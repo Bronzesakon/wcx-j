@@ -27,6 +27,9 @@ object Preferences {
     const val CACHED_LSP_ENVIRONMENT = "cached_lsp_environment"
     const val CACHED_LSP_API_VERSION = "cached_lsp_api_version"
 
+    /** fork: 微信首页是否显示「群总结」入口按钮；J 上游强制显示且无开关，这里默认隐藏。 */
+    const val AI_GROUP_DIGEST_HOME_ENTRY = "ai_group_digest_home_entry"
+
     var verboseLog by prefOption(VERBOSE_LOG, false)
     var noDexResolve by prefOption(NO_DEX_RESOLVE, false)
     var showStartupToast by prefOption(SHOW_STARTUP_TOAST, false)
@@ -38,6 +41,9 @@ object Preferences {
 
     // 「密友功能」分类总开关（默认开启）
     var hiddenContactsMasterEnabled by prefOption(HIDDEN_CONTACTS_MASTER_ENABLED, true)
+
+    // fork: 首页群总结入口默认隐藏，AI 页「设置」里可打开
+    var aiGroupDigestHomeEntry by prefOption(AI_GROUP_DIGEST_HOME_ENTRY, false)
 
     // use this when Google fucked up itself again
 //    var useActivityInsteadOfDialog: Boolean

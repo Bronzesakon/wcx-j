@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.Johnny.wcx.ai.group.GroupDigestStore
+import com.Johnny.wcx.constants.Preferences
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Summarize
 import com.Johnny.wcx.utils.HostInfo
@@ -50,6 +51,9 @@ import com.Johnny.wcx.ui.utils.theme.ThemeSettings
  *
  * 可见性靠一份 400ms 轮询：只有微信首页、且面板没打开时才显示。侧边栏功能开着时它的
  * 轮询已经在扫同一棵 decor 树，这里就跳过自己那次判断（见 [sync]）。
+ *
+ * fork 改动：J 上游这个入口默认常驻且无开关；这里挂上 [Preferences.aiGroupDigestHomeEntry]
+ * （默认 false，即默认隐藏），开关在 AI 页「设置」里，MMKV 跨进程即时生效。
  */
 object GroupDigestEntry {
 
@@ -136,6 +140,11 @@ object GroupDigestEntry {
     }
 
     fun sync(act: Activity, visible: Boolean) {
+        // fork: 首页入口默认隐藏（AI 页「设置」可打开）；关掉时立即摘除已挂的按钮。
+        if (!Preferences.aiGroupDigestHomeEntry) {
+            if (root != null) detach()
+            return
+        }
         val current = root
         if (current == null) {
             if (visible) attach(act)
@@ -181,6 +190,8 @@ object GroupDigestEntry {
         (value * context.resources.displayMetrics.density).toInt()
 
     private fun attach(act: Activity) {
+        // fork: onResume 会直接走这里，开关关闭时直接不挂（400ms 轮询的 sync 里也有同样判断）。
+        if (!Preferences.aiGroupDigestHomeEntry) return
         if (root != null) detach()
         val decor = act.window?.decorView as? ViewGroup ?: return
         val density = act.resources.displayMetrics.density
