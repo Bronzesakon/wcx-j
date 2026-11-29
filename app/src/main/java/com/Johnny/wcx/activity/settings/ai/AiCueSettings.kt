@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.Johnny.wcx.features.ai.AiConfig
 import com.Johnny.wcx.ai.AutoIncrementalScheduler
+import com.Johnny.wcx.constants.Preferences
 import com.Johnny.wcx.features.items.chat.AiCueSound
 import com.Johnny.wcx.features.items.chat.ChatAiSummary
 import com.Johnny.wcx.preferences.WePrefs
@@ -258,6 +259,22 @@ internal fun AiCueSettings(
                     summaryEnabled = it
                     WePrefs.putBool(ChatAiSummary.name, it)
                     ChatAiSummary.isEnabled = it
+                },
+                showDivider = false,
+            )
+        }
+
+        // fork: 首页群总结入口默认隐藏（上游强制显示），这里给一个打开的开关；
+        // MMKV 跨进程即时可见，微信首页的 400ms 轮询会立刻跟上，不需要重启。
+        var digestEntryEnabled by remember { mutableStateOf(Preferences.aiGroupDigestHomeEntry) }
+        SoftCard(contentPadding = 0) {
+            AiSwitchRow(
+                title = "首页群总结入口",
+                subtitle = "微信首页左上角的群总结按钮；默认隐藏，摘要仍可在「群组」页查看",
+                checked = digestEntryEnabled,
+                onCheckedChange = {
+                    digestEntryEnabled = it
+                    Preferences.aiGroupDigestHomeEntry = it
                 },
                 showDivider = false,
             )

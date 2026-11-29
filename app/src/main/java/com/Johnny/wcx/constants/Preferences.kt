@@ -9,6 +9,7 @@ object Preferences {
     const val SHOW_STARTUP_TOAST = "toast_startup"
     const val RESET_DEX_ON_HOT_UPDATE = "reset_dex_on_hot_upd"
     const val MATCH_GENERIC_WXID_EXP = "match_generic_wxid"
+    const val DISABLE_ALL_LOGS = "disable_all_logs"
 
     /** 「密友功能」分类总开关：关闭时该分类下所有功能都不加载（各功能自身开关状态保留）。 */
     const val HIDDEN_CONTACTS_MASTER_ENABLED = "hidden_contacts_master_enabled"
@@ -26,6 +27,9 @@ object Preferences {
     const val CACHED_LSP_ENVIRONMENT = "cached_lsp_environment"
     const val CACHED_LSP_API_VERSION = "cached_lsp_api_version"
 
+    /** fork: 微信首页是否显示「群总结」入口按钮；J 上游强制显示且无开关，这里默认隐藏。 */
+    const val AI_GROUP_DIGEST_HOME_ENTRY = "ai_group_digest_home_entry"
+
     var verboseLog by prefOption(VERBOSE_LOG, false)
     var noDexResolve by prefOption(NO_DEX_RESOLVE, false)
     var showStartupToast by prefOption(SHOW_STARTUP_TOAST, false)
@@ -33,9 +37,13 @@ object Preferences {
 
     // ALWAYS check whether sender is group chat!!!
     var matchGenericWxIdExp by prefOption(MATCH_GENERIC_WXID_EXP, true)
+    var disableAllLogs by prefOption(DISABLE_ALL_LOGS, false)
 
     // 「密友功能」分类总开关（默认开启）
     var hiddenContactsMasterEnabled by prefOption(HIDDEN_CONTACTS_MASTER_ENABLED, true)
+
+    // fork: 首页群总结入口默认隐藏，AI 页「设置」里可打开
+    var aiGroupDigestHomeEntry by prefOption(AI_GROUP_DIGEST_HOME_ENTRY, false)
 
     // use this when Google fucked up itself again
 //    var useActivityInsteadOfDialog: Boolean
