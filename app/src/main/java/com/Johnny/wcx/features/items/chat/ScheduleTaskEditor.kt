@@ -5,6 +5,7 @@ import android.provider.OpenableColumns
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -109,6 +110,7 @@ internal fun ScheduleTaskEditor(
     initialEnabled: Boolean = true,
     subjectRequired: Boolean = false,
     onDismiss: () -> Unit,
+    onDelete: (() -> Unit)? = null,
     onConfirm: (ScheduleTaskDraft) -> Unit
 ) {
     var subject by remember { mutableStateOf("") }
@@ -260,7 +262,16 @@ internal fun ScheduleTaskEditor(
                 )
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = {
+            Row {
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete) {
+                        Text("删除任务", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
         confirmButton = {
             Button(onClick = {
                 val h = timePickerState.hour
@@ -295,7 +306,16 @@ internal fun ScheduleTaskEditor(
                                 tempFilePath = ""
                                 tempDuration = "0"
                                 showSegmentTypeDialog = false
-                                showSegmentEditDialog = true
+                                if (type == MessageType.IMAGE || type == MessageType.VIDEO) {
+                                    // 图片 / 视频支持一次多选，选完直接批量加入消息段列表（不再二次确认，避免加出空段）。
+                                    pickMediaFiles(type) { paths ->
+                                        paths.forEach { path ->
+                                            segments.add(MessageSegment(type = type, filePath = path))
+                                        }
+                                    }
+                                } else {
+                                    showSegmentEditDialog = true
+                                }
                             },
                             headlineContent = { Text(type.description) }
                         )
@@ -337,7 +357,7 @@ internal fun ScheduleTaskEditor(
                         }
                         MessageType.VOICE -> {
                             Button(
-                                onClick = { pickMediaFile(type) { path -> tempFilePath = path } },
+                                onClick = { pickMediaFiles(type) { paths -> paths.firstOrNull()?.let { tempFilePath = it } } },
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("选择语音文件") }
                             if (tempFilePath.isNotBlank()) {
@@ -355,21 +375,23 @@ internal fun ScheduleTaskEditor(
                             )
                         }
                         MessageType.IMAGE, MessageType.VIDEO -> {
+                            // 正常路径在类型选择处直接多选并入库，这里只做兜底。
                             Button(
-                                onClick = { pickMediaFile(type) { path -> tempFilePath = path } },
+                                onClick = {
+                                    pickMediaFiles(type) { paths ->
+                                        paths.forEach { path ->
+                                            segments.add(MessageSegment(type = type, filePath = path))
+                                        }
+                                        showSegmentEditDialog = false
+                                        pendingSegmentType = null
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth()
-                            ) { Text("选择${type.description}文件") }
-                            if (tempFilePath.isNotBlank()) {
-                                Text(
-                                    "已选: ${tempFilePath.substringAfterLast('/')}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            ) { Text("选择${type.description}文件（可多选）") }
                         }
                         MessageType.FILE -> {
                             Button(
-                                onClick = { pickMediaFile(type) { path -> tempFilePath = path } },
+                                onClick = { pickMediaFiles(type) { paths -> paths.firstOrNull()?.let { tempFilePath = it } } },
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("选择文件") }
                             if (tempFilePath.isNotBlank()) {
@@ -604,20 +626,26 @@ private fun FavoritePickerContent(
 
 /**
  * 通过 TransparentActivity 拉起系统文件选择器，把选中的 Uri 内容拷贝到 moduleCache
- * 并把本地路径回调给调用方。IMAGE/VIDEO 走 PickVisualMedia，VOICE/FILE 走 OpenDocument。
+ * 并把本地路径回调给调用方。
+ *
+ * 图片 / 视频支持**一次多选**（上限取系统相册允许的最大值，通常 100）：巡检类任务常常要在同一时间
+ * 往群里一口气发十几张图，逐个添加太费事。语音 / 普通文件仍为单选。
  */
-private fun pickMediaFile(
+private fun pickMediaFiles(
     type: MessageType,
-    onPicked: (String) -> Unit
+    onPicked: (List<String>) -> Unit
 ) {
     TransparentActivity.launch(HostInfo.application) {
         if (type == MessageType.IMAGE || type == MessageType.VIDEO) {
             val launcher = registerForActivityResult(
-                ActivityResultContracts.PickVisualMedia()
-            ) { uri ->
+                ActivityResultContracts.PickMultipleVisualMedia()
+            ) { uris ->
                 finish()
-                if (uri == null) return@registerForActivityResult
-                copyUriToCache(uri, type)?.let(onPicked)
+                if (uris.isNullOrEmpty()) return@registerForActivityResult
+                // 逐个拷进 moduleCache：系统给的 Uri 只是临时授权，任务要等定时触发后才发送，
+                // 必须先把内容落到自己的目录里，否则到点时读不到。
+                val paths = uris.mapNotNull { copyUriToCache(it, type) }
+                if (paths.isNotEmpty()) onPicked(paths)
             }
             val visualMediaType = if (type == MessageType.IMAGE) {
                 ActivityResultContracts.PickVisualMedia.ImageOnly
@@ -635,7 +663,7 @@ private fun pickMediaFile(
             ) { uri ->
                 finish()
                 if (uri == null) return@registerForActivityResult
-                copyUriToCache(uri, type)?.let(onPicked)
+                copyUriToCache(uri, type)?.let { onPicked(listOf(it)) }
             }
             launcher.launch(mimeTypes)
         }

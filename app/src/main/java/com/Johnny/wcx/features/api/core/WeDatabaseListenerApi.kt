@@ -34,12 +34,23 @@ object WeDatabaseListenerApi : ApiFeature() {
         fun allowInsert(table: String, values: ContentValues): Boolean
     }
 
+    /**
+     * 删除过滤器：返回 false 表示阻止本次删除（result 置为 0）。
+     *
+     * 用于「防撤回」这类场景：微信收到服务端通知后直接 DELETE 本地行，
+     * 只监听 update 是拦不到的。注意 whereClause 为空（整表清空/重建）时不要拦。
+     */
+    fun interface IDeleteFilter {
+        fun allowDelete(table: String, whereClause: String?, whereArgs: Array<String>?): Boolean
+    }
+
     private const val TAG = "WeDatabaseListenerApi"
 
     private val insertListeners = CopyOnWriteArrayList<IInsertListener>()
     private val updateListeners = CopyOnWriteArrayList<IUpdateListener>()
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
     private val insertFilters = CopyOnWriteArrayList<IInsertFilter>()
+    private val deleteFilters = CopyOnWriteArrayList<IDeleteFilter>()
 
     /**
      * 最近一次 `insertWithOnConflict` 的数据库实例（insert hook 时捕获）。
@@ -62,6 +73,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.add(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.add(listener)
+        }
     }
 
     fun removeListener(listener: Any) {
@@ -77,6 +91,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.remove(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.remove(listener)
+        }
     }
 
     override fun onEnable() {
@@ -85,12 +102,14 @@ object WeDatabaseListenerApi : ApiFeature() {
         runCatching { hookDatabaseInsert() }.onFailure { WeLogger.e(TAG, "hookDatabaseInsert failed", it) }
         runCatching { hookDatabaseUpdate() }.onFailure { WeLogger.e(TAG, "hookDatabaseUpdate failed", it) }
         runCatching { hookDatabaseQuery() }.onFailure { WeLogger.e(TAG, "hookDatabaseQuery failed", it) }
+        runCatching { hookDatabaseDelete() }.onFailure { WeLogger.e(TAG, "hookDatabaseDelete failed", it) }
     }
 
     override fun onDisable() {
         insertListeners.clear()
         updateListeners.clear()
         insertFilters.clear()
+        deleteFilters.clear()
         queryListeners.clear()
     }
 
@@ -212,6 +231,57 @@ object WeDatabaseListenerApi : ApiFeature() {
         }
     }
 
+    // ==================== Delete Hook ====================
+
+    /**
+     * 挂 `delete(table, whereClause, whereArgs)`。
+     *
+     * 两套库都要试：新版微信走 com.tencent.wcdb.compat.SQLiteDatabase，
+     * 旧版走 com.tencent.wcdb.database.SQLiteDatabase。
+     * 过滤器返回 false 时把 result 置 0（微信认为「删除 0 行」，行仍在库里）。
+     */
+    private fun hookDatabaseDelete() {
+        val classes = listOf(
+            com.tencent.wcdb.compat.SQLiteDatabase::class,
+            SQLiteDatabase::class,
+        )
+        var hooked = 0
+        classes.forEach { clazz ->
+            val deleteMethod = runCatching {
+                clazz.reflekt().firstMethodOrNull {
+                    name = "delete"
+                    parameters(String::class, String::class, Array<String>::class)
+                }
+            }.getOrNull() ?: return@forEach
+            deleteMethod.hookBefore {
+                try {
+                    if (deleteFilters.isEmpty()) return@hookBefore
+                    val table = args.getOrNull(0) as? String ?: return@hookBefore
+                    val whereClause = args.getOrNull(1) as? String
+                    @Suppress("UNCHECKED_CAST")
+                    val whereArgs = args.getOrNull(2) as? Array<String>
+
+                    logWithStack("Delete", table, args)
+
+                    for (filter in deleteFilters) {
+                        val allowed = runCatching { filter.allowDelete(table, whereClause, whereArgs) }
+                            .getOrDefault(true)
+                        if (!allowed) {
+                            result = 0
+                            WeLogger.d(TAG, "delete blocked: table=$table where=$whereClause")
+                            return@hookBefore
+                        }
+                    }
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "delete dispatch failed", e)
+                }
+            }
+            hooked++
+        }
+        if (hooked == 0) WeLogger.w(TAG, "delete 方法未解析，删除拦截不可用")
+        else WeLogger.i(TAG, "delete hook installed on $hooked database class(es)")
+    }
+
     // ==================== Query Hook ====================
 
     private fun hookDatabaseQuery() {
@@ -221,6 +291,9 @@ object WeDatabaseListenerApi : ApiFeature() {
 
         if (isNewVersion) {
             hookNewQueryMethod()
+            // 8.0.72+ 部分查询（含朋友圈列表）改走 wcdb 直连，只 hook compat 包
+            // 会让「朋友圈查询增强」等 SQL 改写失效 —— 两个入口都挂，改写幂等。
+            hookWcdbDatabaseQuery()
         } else {
             hookOldQueryMethod()
         }
@@ -238,31 +311,52 @@ object WeDatabaseListenerApi : ApiFeature() {
             WeLogger.w(TAG, "rawQuery 未解析（新版本路径），查询监听不可用")
             return
         }
-        queryMethod.hookBefore {
-                try {
-                    if (queryListeners.isEmpty()) return@hookBefore
+        queryMethod.hookBefore { dispatchQuery(args) }
+    }
 
-                    val sql = args[0] as? String ?: return@hookBefore
-                    var currentSql = sql
-
-                    logWithStack("rawQuery", "N/A", args)
-
-                    queryListeners.forEach { listener ->
-                        listener.onQuery(currentSql)?.let { currentSql = it }
-                    }
-
-                    if (currentSql != sql) {
-                        args[0] = currentSql
-                        if (Preferences.verboseLog)
-                            WeLogger.d(
-                                TAG,
-                                "[rawQuery] SQL modified: $sql -> $currentSql, stack=${WeLogger.currentStackTrace}"
-                            )
-                    }
-                } catch (e: Throwable) {
-                    WeLogger.e(TAG, "New version query dispatch failed", e)
-                }
+    /**
+     * wcdb 直连入口（com.tencent.wcdb.database.SQLiteDatabase.rawQuery）。
+     * 8.0.72+ 微信的部分查询不再经过 compat 包装层；不挂这个入口的话
+     * 「朋友圈查询增强」等依赖 SQL 改写的功能会整体失效。
+     * 老版本没有该类（或签名不同）时静默跳过。
+     */
+    private fun hookWcdbDatabaseQuery() {
+        val cls = runCatching { Class.forName("com.tencent.wcdb.database.SQLiteDatabase") }.getOrNull() ?: return
+        val queryMethod = runCatching {
+            cls.reflekt().firstMethodOrNull {
+                name = "rawQuery"
+                parameters(String::class, Array<Any>::class)
             }
+        }.getOrNull() ?: return
+        WeLogger.i(TAG, "hook wcdb.database rawQuery for SQL rewrite")
+        queryMethod.hookBefore { dispatchQuery(args) }
+    }
+
+    /** 两个 rawQuery 入口共用的改写逻辑：SQL 改写是幂等的，双入口重复命中无害。 */
+    private fun dispatchQuery(args: Array<Any?>) {
+        try {
+            if (queryListeners.isEmpty()) return
+
+            val sql = args[0] as? String ?: return
+            var currentSql = sql
+
+            logWithStack("rawQuery", "N/A", args)
+
+            queryListeners.forEach { listener ->
+                listener.onQuery(currentSql)?.let { currentSql = it }
+            }
+
+            if (currentSql != sql) {
+                args[0] = currentSql
+                if (Preferences.verboseLog)
+                    WeLogger.d(
+                        TAG,
+                        "[rawQuery] SQL modified: $sql -> $currentSql, stack=${WeLogger.currentStackTrace}"
+                    )
+            }
+        } catch (e: Throwable) {
+            WeLogger.e(TAG, "New version query dispatch failed", e)
+        }
     }
 
     private fun hookOldQueryMethod() {

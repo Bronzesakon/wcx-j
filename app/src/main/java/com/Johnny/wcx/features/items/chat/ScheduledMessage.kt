@@ -1436,6 +1436,12 @@ object ScheduledMessage : ClickableFeature() {
                         showEditDialog = false
                         refreshTasks()
                     },
+                    onDelete = {
+                        deleteSchedule(editingSchedule!!)
+                        showToast("定时任务已删除")
+                        showEditDialog = false
+                        refreshTasks()
+                    },
                     existing = editingSchedule!!
                 )
             } else {
@@ -1508,6 +1514,7 @@ object ScheduledMessage : ClickableFeature() {
     private fun ScheduleEditorDialog(
         onDismiss: () -> Unit,
         onSave: (ScheduleConfig) -> Unit,
+        onDelete: (() -> Unit)? = null,
         existing: ScheduleConfig? = null
     ) {
         val isEditing = existing != null
@@ -1551,6 +1558,7 @@ object ScheduledMessage : ClickableFeature() {
             initialEnabled = existing?.enabled ?: true,
             subjectRequired = false,
             onDismiss = onDismiss,
+            onDelete = onDelete,
             onConfirm = { draft ->
                 if (draft.targets.isEmpty() || draft.talker.isBlank()) {
                     showToast("请选择发送对象")

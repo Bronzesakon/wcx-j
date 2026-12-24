@@ -48,9 +48,9 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        // 跟随 J v348 基线；保留 fork 的发布参数覆盖。
-        versionCode = (project.findProperty("wcx.versionCode") as String?)?.toIntOrNull() ?: 348
-        versionName = (project.findProperty("wcx.versionName") as String?)?.takeIf { it.isNotBlank() } ?: "v348"
+        // 跟随 J v351(dev) 基线；保留 fork 的发布参数覆盖。
+        versionCode = (project.findProperty("wcx.versionCode") as String?)?.toIntOrNull() ?: 351
+        versionName = (project.findProperty("wcx.versionName") as String?)?.takeIf { it.isNotBlank() } ?: "v351"
 
         buildConfigField("String", "COMMIT_HASH", "\"${gitHash}\"")
         buildConfigField("String", "TAG", "\"WCX\"")

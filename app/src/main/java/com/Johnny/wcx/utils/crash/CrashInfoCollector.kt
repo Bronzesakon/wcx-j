@@ -333,23 +333,58 @@ object CrashInfoCollector {
         c.stackTrace.any { e -> MODULE_FRAME_PREFIXES.any { p -> e.className.startsWith(p) } }
     }
 
+    /** 第三方模块帧里常出现的前缀；这些不算「别的模块把锅甩过来」。 */
+    private val FRAMEWORK_FRAME_PREFIXES = arrayOf(
+        "de.robv.android.xposed", "android.", "com.android.", "com.tencent.", "java.", "kotlin.",
+    )
+
+    /**
+     * 找出「别的 Xposed 模块」的栈帧。
+     *
+     * 用户常常同时装了多个模块，别的模块在微信进程里崩了，报告却因为「栈里没有 WCX 代码」
+     * 被判成 HOST_OTHER，最后反馈到 WCX 这边。
+     * 典型例子（真实线上日志）：FakeLoc 的
+     *   io.github.cobylinweiqi.fakeloc.xposed.hooks.WebBridgeHooks
+     * 在主线程调用 WebView.setWebContentsDebuggingEnabled，但 WebView 数据目录已被
+     * com.tencent.mm:br 进程锁定，Chromium 直接抛 RuntimeException。
+     */
+    private fun foreignXposedModule(t: Throwable): String? = causeChain(t).asSequence()
+        .flatMap { it.stackTrace.asSequence() }
+        .map { it.className }
+        .firstOrNull { name ->
+            val looksLikeHookFrame = name.contains(".xposed.") || name.contains(".xposed_") ||
+                name.contains(".hook.", true) || name.contains("XposedHook")
+            looksLikeHookFrame &&
+                MODULE_FRAME_PREFIXES.none { name.startsWith(it) } &&
+                FRAMEWORK_FRAME_PREFIXES.none { name.startsWith(it) }
+        }
+
     /**
      * 崩溃分类：
      * - MODULE         栈中含模块代码，属模块问题
      * - SYSTEM_RESTART system_server 已重启（DeadSystemException），崩溃是连带结果
      * - HOST_RESOURCE  宿主资源加载失败（资源 ID 与文件在运行时不匹配）
      * - HOST_ASSERT    宿主内部主动断言失败（数据/状态校验）
+     * - HOST_MEMORY_GUARD 微信 ProcessElf 内存/性能守护主动杀进程
      * - HOST_OTHER     宿主自身其它异常
      */
     private fun classifyCrash(throwable: Throwable): CrashClass = try {
         val classNames = causeChain(throwable).map { it.javaClass.name }
         val hasModuleFrame = stackContainsModuleFrame(throwable)
+        val foreignModule = foreignXposedModule(throwable)
         when {
             hasModuleFrame -> CrashClass(
                 code = "MODULE",
                 title = "调用栈包含模块代码，属模块相关问题",
                 reason = "崩溃调用栈出现 com.Johnny.wcx / h.Hchat / 脚本运行时等模块包名。",
                 advice = "请把完整日志反馈给维护者。",
+            )
+
+            foreignModule != null -> CrashClass(
+                code = "OTHER_MODULE",
+                title = "另一个 Xposed 模块导致，与 WCX 无关",
+                reason = "崩溃调用栈里出现了其它 Xposed 模块的代码：$foreignModule。",
+                advice = "请关闭该模块（或它的 WebView / 调试相关功能）后复测；这类崩溃不需要反馈 WCX。",
             )
 
             classNames.any {
@@ -359,6 +394,16 @@ object CrashInfoCollector {
                 title = "系统核心进程已重启，本崩溃是连带结果，非模块导致",
                 reason = "DeadSystemException 表示 system_server 已死亡；崩溃发生时手机通常正在系统重启或异常中，所有应用的窗口通信都会受影响。",
                 advice = "无需处理。如需排查重启原因，请查看系统侧记录（tombstone / dropbox），应用侧日志无法定位。",
+            )
+
+            causeChain(throwable).any {
+                it.message?.contains("ProcessEfl found exception", ignoreCase = true) == true ||
+                    it.stackTrace.any { e -> e.className.endsWith("AbstractProcessChecker") }
+            } -> CrashClass(
+                code = "HOST_MEMORY_GUARD",
+                title = "微信自身性能守护杀进程，非模块代码崩溃",
+                reason = "微信 ProcessElf 检测到进程内存/资源占用超过其阈值（HardMode），主动 kill 进程；调用栈中没有模块代码。",
+                advice = "先升级到最新版 WCX（后续版本已做日志降噪、主线程 Dex 异步化等内存/卡顿治理）；若新版仍出现，请提供崩溃前的完整运行日志及「模块自检-上次退出原因」以定位内存大头。",
             )
 
             classNames.any { it.contains("Resources\$NotFoundException") } -> CrashClass(

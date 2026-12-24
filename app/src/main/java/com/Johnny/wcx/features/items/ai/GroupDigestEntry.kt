@@ -1,6 +1,7 @@
 package com.Johnny.wcx.features.items.ai
 
 import android.app.Activity
+import com.Johnny.wcx.features.ai.AiConfig
 import android.app.Application
 import android.os.Bundle
 import android.os.Handler
@@ -27,8 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.Johnny.wcx.preferences.WePrefs
 import com.Johnny.wcx.ai.group.GroupDigestStore
-import com.Johnny.wcx.constants.Preferences
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Summarize
 import com.Johnny.wcx.utils.HostInfo
@@ -52,8 +53,8 @@ import com.Johnny.wcx.ui.utils.theme.ThemeSettings
  * 可见性靠一份 400ms 轮询：只有微信首页、且面板没打开时才显示。侧边栏功能开着时它的
  * 轮询已经在扫同一棵 decor 树，这里就跳过自己那次判断（见 [sync]）。
  *
- * fork 改动：J 上游这个入口默认常驻且无开关；这里挂上 [Preferences.aiGroupDigestHomeEntry]
- * （默认 false，即默认隐藏），开关在 AI 页「设置」里，MMKV 跨进程即时生效。
+ * fork 改动：上游入口开关默认开启，这里改为**默认关闭（隐藏）**；开关仍在 AI 页「设置」里，
+ * MMKV 跨进程即时生效，打开后 400ms 内出现，不需要重启微信。
  */
 object GroupDigestEntry {
 
@@ -75,6 +76,25 @@ object GroupDigestEntry {
      *
      * 侧边栏关闭时它的 400ms 轮询不会启动，所以这里必须自己跟 resume / pause。
      */
+    /**
+     * 首页这枚按钮自己的开关（fork 默认关，即默认隐藏；只在 AI 助手总开关打开后才有意义）。
+     *
+     * 有人觉得它挡在标题栏右侧很碍事，又不想关掉整个 AI 助手，所以给它一个独立开关。
+     */
+    private const val KEY_ENTRY = "ai_group_digest_entry_enabled"
+
+    val isEntryEnabled: Boolean
+        get() = runCatching { WePrefs.getBoolOrDef(KEY_ENTRY, false) }.getOrDefault(false)
+
+    fun setEntryEnabled(enabled: Boolean) {
+        runCatching { WePrefs.putBool(KEY_ENTRY, enabled) }
+            .onFailure { WeLogger.e(TAG, "保存群总结入口开关失败", it) }
+        if (!enabled) detach()
+    }
+
+    /** 能不能挂：AI 助手总开关开着，且这枚按钮自己的开关也开着。 */
+    private fun canShowEntry(): Boolean = AiConfig.isMasterEnabled && isEntryEnabled
+
     fun register(app: Application) {
         if (callbacks != null) return
         val created = object : Application.ActivityLifecycleCallbacks {
@@ -105,6 +125,10 @@ object GroupDigestEntry {
 
     private fun onResume(act: Activity) {
         if (act.javaClass.name != LAUNCHER) return
+        if (!canShowEntry()) {
+            detach()
+            return
+        }
         attach(act)
         startPolling(act)
     }
@@ -140,8 +164,8 @@ object GroupDigestEntry {
     }
 
     fun sync(act: Activity, visible: Boolean) {
-        // fork: 首页入口默认隐藏（AI 页「设置」可打开）；关掉时立即摘除已挂的按钮。
-        if (!Preferences.aiGroupDigestHomeEntry) {
+        if (!canShowEntry()) {
+            // 总开关关闭（或用户单独关掉了这枚按钮）：整体撤掉，不留一个点了没反应的按钮。
             if (root != null) detach()
             return
         }
@@ -190,15 +214,30 @@ object GroupDigestEntry {
         (value * context.resources.displayMetrics.density).toInt()
 
     private fun attach(act: Activity) {
-        // fork: onResume 会直接走这里，开关关闭时直接不挂（400ms 轮询的 sync 里也有同样判断）。
-        if (!Preferences.aiGroupDigestHomeEntry) return
+        // 整段兜住：这里跑在 ActivityLifecycleCallbacks.onActivityResumed 里，
+        // 任何异常都会顺着传播成 "Unable to resume activity LauncherUI"（界面卡死/白屏）。
+        runCatching { attachUnsafe(act) }.onFailure {
+            WeLogger.e(TAG, "attach 失败（已忽略，不影响首页）", it)
+            runCatching { detach() }
+        }
+    }
+
+    private fun attachUnsafe(act: Activity) {
         if (root != null) detach()
         val decor = act.window?.decorView as? ViewGroup ?: return
         val density = act.resources.displayMetrics.density
         val size = (SIZE_DP * density).toInt()
+        val owner = LifecycleOwnerProvider.lifecycleOwner
+        // Compose attach 时会向上找 ViewTreeLifecycleOwner，找不到直接抛
+        // IllegalStateException —— 之前只给 ComposeView 自己设了 owner，8.0.80 上
+        // 仍会在 DecorView 这一层查找失败，把 LauncherUI.onResume 打断。
+        // decor 和 container 都补设（与 ChatToolbar 的宿主处理一致）。
+        runCatching { decor.setLifecycleOwner(owner) }
+            .onFailure { WeLogger.w(TAG, "decor setLifecycleOwner 失败", it) }
         val container = FrameLayout(act)
+        container.setLifecycleOwner(owner)
         val compose = ComposeView(act).apply {
-            setLifecycleOwner(LifecycleOwnerProvider.lifecycleOwner)
+            setLifecycleOwner(owner)
             setContent {
                 InjectedUiTheme(darkTheme = ThemeSettings.themeMode.resolve()) {
                     GroupDigestButton(unread.value) {

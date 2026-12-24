@@ -7,6 +7,7 @@ import android.text.TextUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -332,7 +333,15 @@ public class RedPacketHooker {
         String my = sFastMyWxid;
         if (TextUtils.isEmpty(my)) my = getLoginWxid();
         RedPacketEffectiveRule rule = resolveRule(sender, talker, nativeUrl);
-        return filter.getRejectReason(sender, talker, content, exclusiveRecvUser, my, rule);
+        String result = filter.getRejectReason(sender, talker, content, exclusiveRecvUser, my, rule);
+        if (rule.getKeywordMode() != 0 || result != null) {
+            logx("判定: " + (result == null ? "放行" : result)
+                    + " kwMode=" + rule.getKeywordMode()
+                    + " kw=[" + rule.getKeywords() + "]"
+                    + " text=[" + RedPacketParser.redPacketKeywordText(content) + "]"
+                    + " rule=" + rule.getSourceName());
+        }
+        return result;
     }
 
     private boolean shouldFilterRedBag(String nativeUrl) {
@@ -373,6 +382,7 @@ public class RedPacketHooker {
             notificationCenter.notifyReceived(amount, talker, nativeUrl, rule);
             announcer.announceReceived(amount, talker, nativeUrl, rule);
             autoReply.replyAfterGrabbed(nativeUrl, talker, amount, selfSent);
+            if (!selfSent) recordWcxStats(amount, talker, nativeUrl);
         } finally {
             state.finishDetectedPacket(nativeUrl);
         }
@@ -397,9 +407,41 @@ public class RedPacketHooker {
             announcer.announceReceived(amount, talker, nativeUrl, rule);
             autoReply.replyAfterGrabbed(nativeUrl, talker, amount, false);
             wishSender.sendFromOpenResult(sendId, jsonObj);
+            recordWcxStats(amount, talker, sendId);
         } finally {
             state.finishDetectedPacket(nativeUrl);
         }
+    }
+
+    /**
+     * 把抢到的金额写入本模块的统计库（幂等：同一个红包的重复回调由唯一索引挡掉）。
+     * 统计关闭或金额解析失败时静默跳过，绝不影响抢红包主流程。
+     */
+    private void recordWcxStats(String amount, String talker, String redPacketId) {
+        try {
+            if (!com.Johnny.wcx.features.items.payment.stats.RedPacketStatsManager.INSTANCE.isEnabled()) return;
+            if (TextUtils.isEmpty(amount)) return;
+            double money = Double.parseDouble(amount.replaceAll("[^0-9.]", ""));
+            if (money <= 0) return;
+            com.Johnny.wcx.features.items.payment.stats.RedPacketStatsManager.INSTANCE.addSuccessRecord(
+                lookupSender(redPacketId), talker, money, "红包", System.currentTimeMillis(), redPacketId);
+        } catch (Throwable ignored) {
+            // 统计失败不影响抢红包
+        }
+    }
+
+    /** 状态里只按 nativeUrl 存了发送人 wxid，静默领取回调传的是 sendid，这里两种都兼容。 */
+    private String lookupSender(String redPacketId) {
+        if (TextUtils.isEmpty(redPacketId)) return null;
+        String direct = state.senderMap.get(redPacketId);
+        if (!TextUtils.isEmpty(direct)) return direct;
+        for (Map.Entry<String, String> entry : state.senderMap.entrySet()) {
+            if (redPacketId.equals(getNativeUrlParam(entry.getKey(), "sendid"))
+                    && !TextUtils.isEmpty(entry.getValue())) {
+                return entry.getValue();
+            }
+        }
+        return null;
     }
 
     private void handleSilentFailed(String talker, String nativeUrl, String sendId, String reason) {

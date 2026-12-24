@@ -48,6 +48,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -70,6 +71,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.composables.icons.materialsymbols.MaterialSymbols
 import com.composables.icons.materialsymbols.outlined.Add
@@ -86,6 +88,7 @@ import com.Johnny.wcx.features.api.core.models.IWeContact
 import com.Johnny.wcx.features.core.ClickableFeature
 import com.Johnny.wcx.features.core.Feature
 import com.Johnny.wcx.features.items.contacts.HideContacts
+import com.Johnny.wcx.preferences.WePrefs.Companion.prefOption
 import com.Johnny.wcx.ui.content.AlertDialogContent
 import com.Johnny.wcx.ui.content.Button
 import com.Johnny.wcx.ui.content.ContactsSelector
@@ -142,6 +145,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // WeChat is mid-query. Switching tabs then just asks WeChat to reload the cursor.
     @Volatile
     private var activePredicate: String? = null
+
+    /** 当前选中的分组 id / 类型。ComposeView 重建后靠它把谓词与选中态补回来。 */
+    @Volatile
+    private var activeGroupId: String? = null
+
+    @Volatile
+    private var activeGroupType: GroupType? = null
 
     private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
 
@@ -231,24 +241,29 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             return
         }
         removeGroupHeader()
-        val hadPredicate = activePredicate != null
-        activePredicate = null
+        reapplyActiveFilterIfLost()
+        val restoredGroupId = activeGroupId ?: ALL_TAB_ID
         val composeView = ComposeView(context).apply {
                 val lifecycleOwner = LifecycleOwnerProvider.lifecycleOwner
                 setLifecycleOwner(lifecycleOwner)
 
                 // These values get lost when ComposeView becomes invisible, so we have to lift them
                 // out of the Composable.
-                val selectedGroupIdState = mutableStateOf(ALL_TAB_ID)
+                val selectedGroupIdState = mutableStateOf(restoredGroupId)
                 val groupsState = mutableStateOf(loadGroups())
                 setContent {
                     InjectedUiTheme {
                         var selectedGroupId by selectedGroupIdState
                         var groups by groupsState
+                        // 读取版本号：设置里改了字号/内边距后触发重组
+                        tabStyleVersion.value.let { _ -> }
 
                         ConversationTabs(
                             groups = groups,
                             selectedGroupId = selectedGroupId,
+                            tabTextSp = tabTextSp,
+                            tabPadHDp = tabPadHDp,
+                            tabPadVDp = tabPadVDp,
                             onTabSelected = { groupId ->
                                 selectedGroupId = groupId
                                 selectTab(groups.find { it.id == groupId })
@@ -307,13 +322,15 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         headerComposeView = composeView
         headerListHost = host
-        if (hadPredicate) WeConversationApi.reloadConversations()
+        if (restoredGroupId != ALL_TAB_ID) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
     }
 
     override fun onDisable() {
         // Clear the active predicate so the conversation list shows all conversations.
         activePredicate = null
+        activeGroupId = null
+        activeGroupType = null
         // Remove the tab bar header view from the ListView to clean up the UI.
         // Must run on the UI thread since it manipulates the View hierarchy.
         runOnUiThread {
@@ -333,6 +350,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         showComposeDialog(context) {
             var masterEnabled by remember { mutableStateOf(isEnabled) }
             var groups by remember { mutableStateOf(loadGroups().filter { !isAllTab(it.id) }) }
+            var textSpInput by remember { mutableIntStateOf(tabTextSp) }
+            var padHInput by remember { mutableIntStateOf(tabPadHDp) }
+            var padVInput by remember { mutableIntStateOf(tabPadVDp) }
 
             AlertDialogContent(
                 title = { Text("对话分组") },
@@ -349,6 +369,54 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                             headlineContent = { Text("总开关", fontWeight = FontWeight.SemiBold) },
                             supportingContent = {
                                 Text("向主页顶部添加 Tab 栏，将对话分组\n建议同时启用「界面美化/隐藏主页下滑「最近」页」")
+                            }
+                        )
+
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                        // 顶部标签外观（字号 / 按钮内边距）：旧版写死 14sp + 18/9dp 偏大
+                        Text(
+                            text = "顶部标签外观",
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                        ListItem(
+                            headlineContent = { Text("字体大小：${textSpInput} sp") },
+                            supportingContent = {
+                                Slider(
+                                    value = textSpInput.toFloat(),
+                                    onValueChange = {
+                                        textSpInput = it.toInt().coerceIn(TAB_TEXT_SP_MIN, TAB_TEXT_SP_MAX)
+                                    },
+                                    valueRange = TAB_TEXT_SP_MIN.toFloat()..TAB_TEXT_SP_MAX.toFloat(),
+                                    steps = TAB_TEXT_SP_MAX - TAB_TEXT_SP_MIN - 1,
+                                )
+                            }
+                        )
+                        ListItem(
+                            headlineContent = { Text("按钮横向内边距：${padHInput} dp") },
+                            supportingContent = {
+                                Slider(
+                                    value = padHInput.toFloat(),
+                                    onValueChange = {
+                                        padHInput = it.toInt().coerceIn(TAB_PAD_H_MIN, TAB_PAD_H_MAX)
+                                    },
+                                    valueRange = TAB_PAD_H_MIN.toFloat()..TAB_PAD_H_MAX.toFloat(),
+                                    steps = TAB_PAD_H_MAX - TAB_PAD_H_MIN - 1,
+                                )
+                            }
+                        )
+                        ListItem(
+                            headlineContent = { Text("按钮纵向内边距：${padVInput} dp") },
+                            supportingContent = {
+                                Slider(
+                                    value = padVInput.toFloat(),
+                                    onValueChange = {
+                                        padVInput = it.toInt().coerceIn(TAB_PAD_V_MIN, TAB_PAD_V_MAX)
+                                    },
+                                    valueRange = TAB_PAD_V_MIN.toFloat()..TAB_PAD_V_MAX.toFloat(),
+                                    steps = TAB_PAD_V_MAX - TAB_PAD_V_MIN - 1,
+                                )
                             }
                         )
 
@@ -417,6 +485,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     Button(onClick = {
                         val wasEnabled = isEnabled
                         isEnabled = masterEnabled
+                        tabTextSp = textSpInput
+                        tabPadHDp = padHInput
+                        tabPadVDp = padVInput
+                        tabStyleVersion.value += 1
                         // When disabling the master switch, reload the conversation list so the
                         // tab bar and filter are removed in real-time without requiring a restart.
                         if (wasEnabled && !masterEnabled) {
@@ -434,15 +506,45 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // Resolve the predicate here, on the main thread, NOT inside the query hook: preset/SQL
         // groups need a DB read to materialize their member list, and doing that while WeChat is
         // already running the list query would nest reads on the same path.
-        // The "全部" tab (or a null group) applies no filter.
+        setActiveGroup(group)
+        WeLogger.i(
+            TAG,
+            "选中分组: name=${group?.name} type=${group?.type} members=${group?.members?.size ?: 0} " +
+                    "predicate=${activePredicate?.take(200)}"
+        )
+        // No DB writes: reloadConversations re-runs the list query on the main thread, and our
+        // query hook injects the new filter, so the visible rows change without touching any row.
+        WeConversationApi.reloadConversations()
+    }
+
+    /** 统一同步「选中 id + 类型 + 谓词」，三者不能各说各话。 */
+    private fun setActiveGroup(group: ChatGroup?) {
+        activeGroupId = group?.id
+        activeGroupType = group?.type
         activePredicate = if (group == null || isAllTab(group.id)) {
             null
         } else {
             buildGroupPredicate(group)
         }
-        // No DB writes: reloadConversations re-runs the list query on the main thread, and our
-        // query hook injects the new filter, so the visible rows change without touching any row.
-        WeConversationApi.reloadConversations()
+    }
+
+    /**
+     * 从会话页返回首页时 MainUI 会重建、ComposeView 被丢弃，局部 selectedGroupId 清零、
+     * activePredicate 也可能被清掉，而列表紧接着跑一次全量查询 —— 表现就是「分组 tab 还在，
+     * 内容却是全量」。这里按 activeGroupId 把谓词补回来。
+     */
+    private fun reapplyActiveFilterIfLost() {
+        val id = activeGroupId ?: return
+        if (isAllTab(id) || activePredicate != null) return
+        val group = loadGroups().find { it.id == id }
+        if (group == null) {
+            activeGroupId = null
+            activeGroupType = null
+            return
+        }
+        activeGroupType = group.type
+        activePredicate = buildGroupPredicate(group)
+        WeLogger.i(TAG, "重建后补回分组谓词: ${group.name}")
     }
 
     /**
@@ -456,10 +558,20 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         return when (group.type) {
             GroupType.PRESET_UNREAD -> "rconversation.unReadCount>0 OR rconversation.unReadMuteCount>0"
             GroupType.PRESET_GROUPS -> "rconversation.username LIKE '%@chatroom'"
-            GroupType.PRESET_OFFICIALS -> "rconversation.username LIKE 'gh_%'"
+            GroupType.PRESET_OFFICIALS -> officialAccountsPredicate()
             GroupType.MANUAL -> membersInClause(normalizeMemberIds(group.members))
             GroupType.SQL -> membersInClause(resolveGroupMembers(group))
         }
+    }
+
+    /**
+     * 8.0.x 把订阅号/服务号折叠成 officialaccounts / service_officialaccounts 两个聚合会话行，
+     * 这两个行不带 gh_ 前缀。只写 LIKE 'gh_%' 会导致「公众号」分组里只剩微信支付/微信运动这类
+     * 没有折叠进容器的行。这两行本来就是首页真实行，点进去是微信原生订阅号/服务号盒子。
+     */
+    private fun officialAccountsPredicate(): String {
+        val list = OFFICIAL_FOLD_CONTAINERS.joinToString(",") { "'$it'" }
+        return "(rconversation.username LIKE 'gh_%' OR rconversation.username IN ($list))"
     }
 
     private fun membersInClause(members: List<String>): String {
@@ -515,6 +627,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     // Returns the rewritten SQL, or null to leave it untouched (all non-list queries and "全部").
     private fun rewriteConversationListSql(sql: String): String? {
         val predicate = activePredicate ?: return null
+        if (predicate == "0") {
+            WeLogger.w(TAG, "当前分组谓词为空集合（members 解析不到），列表将显示为空: group=${activeGroupId}")
+        }
         if (!looksLikeConversationListQuery(sql)) {
             // 谓词在但这条 SQL 不像主页列表查询：以前完全静默，排查「分组切过去没有效果」无从下手。
             if (sql.contains("rconversation", ignoreCase = true)) {
@@ -531,7 +646,80 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     hidden.joinToString(",") { "'${it.replace("'", "''")}'" } + ")"
         }
 
-        return injectCondition(sql, "($predicate)$hiddenClause")
+        // 手动 / SQL 分组里手选的单个订阅号、服务号在 8.0.x 被折叠容器接管：根查询里的
+        // ((parentRef is null) or (parentRef in (...))) 会先把它们排除，后面追加的
+        // AND username IN (...) 只能收窄、捞不回来。只在根级查询时把 WHERE 里的 parentRef
+        // 投影成「折叠容器当作 NULL」，让手选成员重新出现；盒内查询（parentRef = 'xxx'）原样放过。
+        val groupType = activeGroupType
+        val expanded = if ((groupType == GroupType.MANUAL || groupType == GroupType.SQL) &&
+            isRootListQuery(sql)
+        ) {
+            expandParentRefInWhere(sql)
+        } else {
+            sql
+        }
+
+        return injectCondition(expanded, "($predicate)$hiddenClause")
+    }
+
+    private fun isRootListQuery(sql: String): Boolean {
+        val lower = sql.lowercase()
+        return lower.contains("parentref is null") || lower.contains("ifnull(parentref")
+    }
+
+    /**
+     * 只改 WHERE 之后的 parentRef（SELECT 列名不能动，否则微信按列名取值会拿不到）。
+     * 跳过单引号 / 双引号字面量，避免误伤 'parentRef' 这类字符串常量。
+     */
+    private fun expandParentRefInWhere(sql: String): String {
+        val lower = sql.lowercase()
+        val whereIdx = lower.indexOf(" where ")
+        if (whereIdx < 0) return sql
+        val head = sql.substring(0, whereIdx)
+        val tail = sql.substring(whereIdx)
+        val containers = OFFICIAL_FOLD_CONTAINERS.joinToString(",") { "'$it'" }
+        val replacement = "CASE WHEN parentRef IN ($containers) THEN NULL ELSE parentRef END"
+
+        val sb = StringBuilder(tail.length + replacement.length * 2)
+        var i = 0
+        while (i < tail.length) {
+            val c = tail[i]
+            if (c == '\'' || c == '"') {
+                val quote = c
+                sb.append(c)
+                i++
+                while (i < tail.length) {
+                    val ch = tail[i]
+                    sb.append(ch)
+                    i++
+                    if (ch == quote) {
+                        // SQL 里 '' / "" 是转义，继续当字符串看
+                        if (i < tail.length && tail[i] == quote) {
+                            sb.append(tail[i])
+                            i++
+                        } else {
+                            break
+                        }
+                    }
+                }
+                continue
+            }
+            if (i + 9 <= tail.length && tail.regionMatches(i, "parentref", 0, 9, ignoreCase = true)) {
+                val before = if (i == 0) ' ' else tail[i - 1]
+                val afterIdx = i + 9
+                val after = if (afterIdx >= tail.length) ' ' else tail[afterIdx]
+                val isBoundary = !before.isLetterOrDigit() && before != '_' &&
+                    !after.isLetterOrDigit() && after != '_'
+                if (isBoundary) {
+                    sb.append(replacement)
+                    i = afterIdx
+                    continue
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return head + sb.toString()
     }
 
     private fun looksLikeConversationListQuery(sql: String): Boolean {
@@ -544,9 +732,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             lower.contains("conversationboxservice")) return false
         // The homepage list query is the one carrying per-conversation display columns; ignore
         // aggregate/count/single-row lookups so we don't corrupt unrelated reads.
-        return lower.contains("conversationtime") &&
-                lower.contains("unreadcount") &&
-                lower.contains("digestuser")
+        // 8.0.80 起列表查询的列选择与旧版不同（digestUser 在某些查询里已不再出现），
+        // 只保留「会话时间 + 未读数」这两个主页列表必带的列，避免分组过滤被整体跳过。
+        return lower.contains("conversationtime") && lower.contains("unreadcount")
     }
 
     // Insert an extra WHERE predicate before any ORDER BY / GROUP BY / LIMIT tail, joining with the
@@ -563,6 +751,24 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     private const val TAG = "ConversationGrouping"
+
+    // ── 顶部标签外观（可在分组设置里调；旧版写死 14sp + 18/9dp，偏大） ──
+    private const val TAB_TEXT_SP_MIN = 10
+    private const val TAB_TEXT_SP_MAX = 16
+    private const val TAB_PAD_H_MIN = 8
+    private const val TAB_PAD_H_MAX = 20
+    private const val TAB_PAD_V_MIN = 4
+    private const val TAB_PAD_V_MAX = 12
+
+    private var tabTextSp by prefOption("group_tab_text_sp", 12)
+    private var tabPadHDp by prefOption("group_tab_pad_h_dp", 14)
+    private var tabPadVDp by prefOption("group_tab_pad_v_dp", 6)
+
+    /** 设置保存后自增，触发已装的顶部标签栏重组（字号/内边距立即生效）。 */
+    private val tabStyleVersion = mutableStateOf(0)
+
+    /** 8.0.x 的订阅号 / 服务号折叠容器（不带 gh_ 前缀）。 */
+    private val OFFICIAL_FOLD_CONTAINERS = listOf("officialaccounts", "service_officialaccounts")
 
     private val methodOnTabCreate by dexMethod {
         matcher {
@@ -598,6 +804,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         onReorder: (List<String>) -> Unit,
         modifier: Modifier = Modifier,
         containerColor: Color = if (isSystemInDarkTheme()) Color(0xFF111111) else Color(0xFFEDEDED),
+        tabTextSp: Int = 12,
+        tabPadHDp: Int = 14,
+        tabPadVDp: Int = 6,
     ) {
         var menuForGroupId by remember { mutableStateOf<String?>(null) }
         // Sort (edit) mode: tabs jiggle in place and can be long-pressed to drag-reorder.
@@ -626,7 +835,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     groups = orderedGroups,
                     onMove = { from, to ->
                         order = order.toMutableList().apply { add(to, removeAt(from)) }
-                    }
+                    },
+                    tabTextSp = tabTextSp,
+                    tabPadHDp = tabPadHDp,
+                    tabPadVDp = tabPadVDp,
                 )
             } else {
                 LazyRow(
@@ -645,7 +857,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                                 label = group.name,
                                 selected = selectedGroupId == group.id,
                                 onClick = { onTabSelected(group.id) },
-                                onLongClick = { menuForGroupId = group.id }
+                                onLongClick = { menuForGroupId = group.id },
+                                textSp = tabTextSp,
+                                padH = tabPadHDp,
+                                padV = tabPadVDp,
                             )
 
                             DropdownMenu(
@@ -762,6 +977,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private fun SortableTabsRow(
         groups: List<ChatGroup>,
         onMove: (from: Int, to: Int) -> Unit,
+        tabTextSp: Int = 12,
+        tabPadHDp: Int = 14,
+        tabPadVDp: Int = 6,
     ) {
         val listState = rememberLazyListState()
         val scope = rememberCoroutineScope()
@@ -880,7 +1098,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                         .zIndex(if (dragging || settling) 1f else 0f)
                         // Neighbours springing aside to make room animate their placement smoothly
                         // instead of jumping. The dragged tab is excluded (it tracks the finger).
-                        .then(if (dragging || settling) Modifier else Modifier.animateItem())
+                        .then(if (dragging || settling) Modifier else Modifier.animateItem()),
+                    textSp = tabTextSp,
+                    padH = tabPadHDp,
+                    padV = tabPadVDp,
                 )
             }
         }
@@ -911,6 +1132,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         selected: Boolean,
         onClick: () -> Unit,
         onLongClick: () -> Unit,
+        textSp: Int = 12,
+        padH: Int = 14,
+        padV: Int = 6,
     ) {
         val backgroundColor = if (selected) {
             MaterialTheme.colorScheme.primary
@@ -932,12 +1156,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 modifier = Modifier
                     .clip(CircleShape)
                     .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                    .padding(horizontal = 18.dp, vertical = 9.dp),
+                    .padding(horizontal = padH.dp, vertical = padV.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelLarge.copy(
+                        fontSize = textSp.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                     )
                 )
@@ -957,6 +1182,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         phaseIndex: Int,
         dragOffsetX: () -> Float,
         modifier: Modifier = Modifier,
+        textSp: Int = 12,
+        padH: Int = 14,
+        padV: Int = 6,
     ) {
         val transition = rememberInfiniteTransition(label = "jiggle")
         // Alternate the start phase per index so neighbouring tabs jiggle out of sync.
@@ -1001,12 +1229,12 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .padding(horizontal = 18.dp, vertical = 9.dp),
+                    .padding(horizontal = padH.dp, vertical = padV.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = label,
-                    style = MaterialTheme.typography.labelLarge
+                    style = MaterialTheme.typography.labelLarge.copy(fontSize = textSp.sp)
                 )
             }
         }
